@@ -8,6 +8,16 @@ or: https://github.com/kalle07/pdf2txt-parser/releases/download/V8d/PDFParser-by
 📥 Downloads: <!--download-count-->108<!--/download-count--> 
 <br>
 
+
+<b>&#x21e8;</b> give me a ❤️ or ⭐, if you like  ;)<br><br>
+
+newest: <b>PDF Parser by Kalle07 </b>
+<br>
+
+<img width="1179" height="888" alt="grafik" src="https://github.com/user-attachments/assets/4a6e750f-2ddc-4711-b5a4-30c480f75b77" />
+
+<br>
+
 <br>
 <b>The PDF Parser is a high-performance desktop application for extracting text, tables, images, drawings, and metadata from PDF documents. Built for speed with multi-core processing and batch conversion, it helps researchers, engineers, businesses, and developers convert large PDF collections into clean, searchable text while preserving valuable document information.<br>
 
@@ -27,17 +37,6 @@ Check the PDF before converting it to text: go to any page, ideally one at the b
 <b>EXE - ONLY WINDOWS</b><br>
 <b>python install available, should be run everywhere</b><br>
 <br>
-
-<b>&#x21e8;</b> give me a ❤️ or ⭐, if you like  ;)<br><br>
-
-newest: <b>PDF Parser by Kalle07 </b>
-<br>
-
-<img width="1179" height="888" alt="grafik" src="https://github.com/user-attachments/assets/4a6e750f-2ddc-4711-b5a4-30c480f75b77" />
-
-<br>
-
-
 
 Most LLM applications only convert your PDF simple to txt, nothing more, its like you save your PDF as txt file. Often textblocks are mixed and tables not readable.
 Therefore its better to convert it with some help of a <b>parser</b>.<br><br>
