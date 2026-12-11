@@ -34,16 +34,11 @@ class ImageExtractor:
     # near-full-page images and are never saved.
     NEAR_FULL_PAGE_RATIO = 0.90
 
-    # If text blocks completely covered by an image occupy at least this
-    # fraction of the image area, the image is skipped.
-    TEXT_COVERAGE_RATIO = 0.80
-
-
-    # Small tolerance for PDF floating-point/layout differences when deciding
-    # whether an image completely covers a text block. This prevents visually
-    # coincident image/text boxes from being treated as unrelated objects just
-    # because one edge differs by a point or two.
-    TEXT_CONTAINMENT_PERCENT_TOLERANCE = 0.05
+    # Large images that almost exactly match a text block are usually
+    # background fills rather than useful foreground illustrations.
+    BACKGROUND_IMAGE_MIN_PAGE_AREA_RATIO = 0.50
+    BACKGROUND_IMAGE_TEXT_OVERLAP_RATIO = 0.90
+    BACKGROUND_IMAGE_AREA_TOLERANCE = 0.10
 
     def __init__(self, config, pdf_filename: str, image_dir: str):
         """Initialize extractor with configuration and output directory."""
@@ -141,9 +136,10 @@ class ImageExtractor:
 
         3. Images violating margin rules are skipped.
 
-        4. For non-full-page images, if text blocks completely inside the image
-           collectively cover at least ``TEXT_COVERAGE_RATIO`` of the image width
-           and height, the image is skipped.
+        4. A large image is skipped as a probable background when it covers
+           more than 50% of the page and either one or several text blocks
+           together occupy approximately the same area (within +/- 10%) while
+           covering more than 90% of the smaller combined region.
 
         5. The per-page maximum item limit is applied.
 
@@ -211,9 +207,14 @@ class ImageExtractor:
             )
 
         # ------------------------------------------------------------------
-        # Rule 4: skip image if contained text blocks dominate the image area.
+        # Rule 4: skip large background-like images that closely match either
+        # one text block or the combined area of multiple text blocks.
         # ------------------------------------------------------------------
-        if self._covered_text_fills_image(bbox, text_blocks_bboxes):
+        if self._is_large_text_background(
+            bbox,
+            BoundingBox.from_tuple(page.rect),
+            text_blocks_bboxes,
+        ):
             return ImageInfo(
                 img_idx=img_idx + 1,
                 xref=xref,
@@ -221,13 +222,15 @@ class ImageExtractor:
                 saved=False,
                 filename=None,
                 filepath=None,
-                skipped_reason="image is mostly covered by contained text blocks",
+                skipped_reason=(
+                    "large background-like image matches combined text-block area "
+                    "(page area >50%, smaller-region overlap >90%, "
+                    "area difference <=10%)"
+                ),
                 width=img_width,
                 height=img_height,
                 bbox=bbox,
             )
-
-
 
         # ------------------------------------------------------------------
         # Rule 5: max items per page.
@@ -325,121 +328,158 @@ class ImageExtractor:
             and height_ratio >= self.NEAR_FULL_PAGE_RATIO
         )
 
-
-    def _covered_text_fills_image(
-        self,
+    @classmethod
+    def _is_large_text_background(
+        cls,
         image_bbox: BoundingBox,
+        page_bbox: BoundingBox,
         text_blocks_bboxes: Optional[List[Tuple[float, float, float, float]]],
     ) -> bool:
+        """Detect a large image whose area is occupied by one or more text blocks.
+
+        The image is considered a background candidate only when all of these
+        conditions hold:
+
+        * the visible image occupies more than 50% of the page area;
+        * the union area of the overlapping text blocks is within +/- 10% of
+          the visible image area;
+        * the union of their intersections with the image covers more than 90%
+          of the smaller of the image area and combined text-block area.
+
+        Using rectangle unions rather than simply adding areas avoids counting
+        overlapping text-block bounding boxes twice. This supports both one
+        large text block and several adjacent or multiline text blocks whose
+        combined occupied area matches the image.
         """
-        Return True when contained text blocks cover at least TEXT_COVERAGE_RATIO 
-        of the image area.
-        
-        Text blocks are considered "contained" if they lie within the image bounds, 
-        allowing for a percentage-based tolerance to handle slight layout shifts 
-        or blocks that are slightly larger than the image (e.g., up to 105%).
-        """
+        visible_image_bbox = cls._intersection_bbox(image_bbox, page_bbox)
+        if visible_image_bbox is None:
+            return False
+
+        page_area = page_bbox.area
+        image_area = visible_image_bbox.area
+        if page_area <= 0 or image_area <= 0:
+            return False
+
+        image_page_ratio = image_area / page_area
+        if image_page_ratio <= cls.BACKGROUND_IMAGE_MIN_PAGE_AREA_RATIO:
+            return False
+
         if not text_blocks_bboxes:
             return False
 
-        image_width = image_bbox.width
-        image_height = image_bbox.height
-        if image_width <= 0 or image_height <= 0:
-            return False
-
-        # Calculate absolute tolerance based on image dimensions and percentage
-        x_tolerance = self.TEXT_CONTAINMENT_PERCENT_TOLERANCE * image_width
-        y_tolerance = self.TEXT_CONTAINMENT_PERCENT_TOLERANCE * image_height
-        
-        covered_rects: List[Tuple[float, float, float, float]] = []
+        visible_text_rectangles: List[Tuple[float, float, float, float]] = []
+        overlapping_text_rectangles: List[Tuple[float, float, float, float]] = []
 
         for text_bbox_tuple in text_blocks_bboxes:
             if not text_bbox_tuple or len(text_bbox_tuple) != 4:
                 continue
 
-            text_bbox = BoundingBox.from_tuple(text_bbox_tuple)
-            
-            # Skip degenerate boxes
-            if text_bbox.width <= 0 or text_bbox.height <= 0:
+            try:
+                text_bbox = BoundingBox.from_tuple(text_bbox_tuple)
+            except (TypeError, ValueError):
                 continue
 
-            # Check spatial containment with percentage-based tolerance.
-            # This allows text blocks to be slightly larger than the image 
-            # (up to TEXT_CONTAINMENT_PERCENT_TOLERANCE on each side) and still be counted.
-            is_contained = (
-                text_bbox.x0 >= image_bbox.x0 - x_tolerance
-                and text_bbox.y0 >= image_bbox.y0 - y_tolerance
-                and text_bbox.x1 <= image_bbox.x1 + x_tolerance
-                and text_bbox.y1 <= image_bbox.y1 + y_tolerance
+            visible_text_bbox = cls._intersection_bbox(text_bbox, page_bbox)
+            if visible_text_bbox is None:
+                continue
+
+            overlap_bbox = cls._intersection_bbox(
+                visible_image_bbox,
+                visible_text_bbox,
             )
-            
-            if not is_contained:
-                continue
+            if overlap_bbox is not None:
+                # Only blocks that actually intersect this image belong to
+                # its candidate text region. Their full page-visible bounds
+                # contribute to the combined area; the intersection bounds
+                # determine how much of that region is covered by the image.
+                visible_text_rectangles.append(visible_text_bbox.to_tuple())
+                overlapping_text_rectangles.append(overlap_bbox.to_tuple())
 
-            # Clip the text block to the image bounds for accurate area calculation.
-            # This ensures we only count the overlap, not the part sticking out.
-            clipped_x0 = max(image_bbox.x0, text_bbox.x0)
-            clipped_y0 = max(image_bbox.y0, text_bbox.y0)
-            clipped_x1 = min(image_bbox.x1, text_bbox.x1)
-            clipped_y1 = min(image_bbox.y1, text_bbox.y1)
-
-            # Only add if there is actual overlap
-            if clipped_x1 > clipped_x0 and clipped_y1 > clipped_y0:
-                covered_rects.append((clipped_x0, clipped_y0, clipped_x1, clipped_y1))
-
-        if not covered_rects:
+        if not overlapping_text_rectangles:
             return False
 
-        # Calculate the union area of all contained text blocks to handle overlaps correctly
-        covered_area = self._rectangle_union_area(covered_rects)
-        image_area = image_width * image_height
-        
-        if image_area <= 0:
+        # Calculate the actual occupied areas. Rectangle unions prevent
+        # overlapping block bboxes from inflating the combined text area.
+        combined_text_area = cls._rectangle_union_area(visible_text_rectangles)
+        combined_overlap_area = cls._rectangle_union_area(
+            overlapping_text_rectangles
+        )
+        if combined_text_area <= 0 or combined_overlap_area <= 0:
             return False
 
-        coverage_ratio = covered_area / image_area
+        # +/-10% is measured relative to the visible image area.
+        area_difference = abs(combined_text_area - image_area) / image_area
+        if area_difference > cls.BACKGROUND_IMAGE_AREA_TOLERANCE:
+            return False
 
-        return coverage_ratio >= self.TEXT_COVERAGE_RATIO
-
+        smaller_area = min(image_area, combined_text_area)
+        overlap_coverage = combined_overlap_area / smaller_area
+        return overlap_coverage > cls.BACKGROUND_IMAGE_TEXT_OVERLAP_RATIO
 
     @staticmethod
     def _rectangle_union_area(
         rectangles: List[Tuple[float, float, float, float]],
     ) -> float:
-        """Return the union area of axis-aligned rectangles."""
-        if not rectangles:
+        """Calculate the exact union area of axis-aligned rectangles.
+
+        A vertical-slab sweep is sufficient here because PDF pages generally
+        contain relatively few text blocks. It also correctly handles
+        overlapping text-block bounds without double-counting their area.
+        """
+        valid_rectangles = [
+            (float(x0), float(y0), float(x1), float(y1))
+            for x0, y0, x1, y1 in rectangles
+            if x1 > x0 and y1 > y0
+        ]
+        if not valid_rectangles:
             return 0.0
 
-        x_edges = sorted(
-            {x for x0, _, x1, _ in rectangles for x in (x0, x1)}
+        x_coordinates = sorted(
+            {coordinate for rect in valid_rectangles for coordinate in (rect[0], rect[2])}
         )
-        union_area = 0.0
+        total_area = 0.0
 
-        for x0, x1 in zip(x_edges, x_edges[1:]):
-            strip_width = x1 - x0
-            if strip_width <= 0:
+        for x_left, x_right in zip(x_coordinates, x_coordinates[1:]):
+            slab_width = x_right - x_left
+            if slab_width <= 0:
                 continue
 
-            y_intervals = [
+            y_intervals = sorted(
                 (y0, y1)
-                for rx0, y0, rx1, y1 in rectangles
-                if rx0 < x1 and rx1 > x0 and y1 > y0
-            ]
+                for x0, y0, x1, y1 in valid_rectangles
+                if x0 < x_right and x1 > x_left
+            )
             if not y_intervals:
                 continue
 
-            y_intervals.sort()
             covered_y = 0.0
-            current_y0, current_y1 = y_intervals[0]
+            merged_y_start, merged_y_end = y_intervals[0]
 
-            for y0, y1 in y_intervals[1:]:
-                if y0 <= current_y1:
-                    current_y1 = max(current_y1, y1)
+            for y_start, y_end in y_intervals[1:]:
+                if y_start <= merged_y_end:
+                    merged_y_end = max(merged_y_end, y_end)
                 else:
-                    covered_y += current_y1 - current_y0
-                    current_y0, current_y1 = y0, y1
+                    covered_y += merged_y_end - merged_y_start
+                    merged_y_start, merged_y_end = y_start, y_end
 
-            covered_y += current_y1 - current_y0
-            union_area += strip_width * covered_y
+            covered_y += merged_y_end - merged_y_start
+            total_area += slab_width * covered_y
 
-        return union_area
+        return total_area
+
+    @staticmethod
+    def _intersection_bbox(
+        bbox1: BoundingBox,
+        bbox2: BoundingBox,
+    ) -> Optional[BoundingBox]:
+        """Return the intersection of two bounding boxes, if non-empty."""
+        x0 = max(bbox1.x0, bbox2.x0)
+        y0 = max(bbox1.y0, bbox2.y0)
+        x1 = min(bbox1.x1, bbox2.x1)
+        y1 = min(bbox1.y1, bbox2.y1)
+
+        if x1 <= x0 or y1 <= y0:
+            return None
+
+        return BoundingBox(x0, y0, x1, y1)
+

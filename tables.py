@@ -322,7 +322,7 @@ class TableProcessor:
             potential_header_row = rows_for_processing[0]
             first_cell_empty = (
                 len(potential_header_row) >= 2
-                and str(potential_header_row[0]).strip() in ("", "null", "none", "-", "_")
+                and TableProcessor._is_empty_cell(potential_header_row[0])
             )
 
             if first_cell_empty:
@@ -766,6 +766,7 @@ class TableProcessor:
         max_chars: int = 250,
         max_distance_px: float = 10.0,
         max_overlap_px: float = 2.0,
+        attach_below: bool = True,
     ) -> "TableData":
         """
         Attach small nearby text blocks to a table.
@@ -826,8 +827,10 @@ class TableProcessor:
                     best_above_text = stripped_text
                     best_above_gap = abs(gap)
 
-            # Candidate below the table.
-            if is_close_below_table(
+            # Candidate below the table. A detector-provided description row
+            # already contains the table's footer; do not attach the next
+            # section heading as an additional description.
+            if attach_below and is_close_below_table(
                 table_bbox,
                 bbox,
                 max_distance_px=max_distance_px,

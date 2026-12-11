@@ -44,6 +44,7 @@ from post_process import (
     remove_nonprintable_chars,
 )
 from tables import TableData, TableProcessor
+from table_layout import TextPositionTableDetector
 #   –‑ Table cleaning, structuring and JSON‑serialization helpers
 
 
@@ -66,6 +67,8 @@ class ConversionConfig:
 
     save_images: bool = True
     save_drawings: bool = True
+    detect_tables_with_lines: bool = True
+    detect_tables_without_lines: bool = False
     min_size_px: int = 100
     max_items_per_page: int = 10
 
@@ -325,6 +328,8 @@ def assemble_results(
             output.write(f"Image Extraction: {'enabled' if config.save_images else 'disabled'}\n")
             output.write(f"Drawing Extraction: {'enabled' if config.save_drawings else 'disabled'}\n")
             output.write(f"Formula Extraction: {'enabled' if config.save_formulas else 'disabled'}\n")
+            output.write(f"Tables with lines: {'enabled' if config.detect_tables_with_lines else 'disabled'}\n")
+            output.write(f"Tables without lines (text positions): {'enabled' if config.detect_tables_without_lines else 'disabled'}\n")
         # ---------------------------------------
 
         output.write(f"Word Count: {total_stats['word_count']}\n")
@@ -913,11 +918,12 @@ class PageProcessor:
         Block boundaries and bounding boxes come from ``get_text("blocks")``.
         ``get_text("words")`` supplies the word positions used to decide where
         spaces belong. Line detection is restricted to each original block.
+        # do not add | pymupdf.TEXT_INHIBIT_SPACES + delete some whitespaces that needed
         """
         blocks = page.get_text("blocks")
         words = page.get_text(
             "words",
-            flags=pymupdf.TEXTFLAGS_WORDS # to agressive | pymupdf.TEXT_INHIBIT_SPACES
+            flags=pymupdf.TEXTFLAGS_WORDS
         )        
         if not blocks or not words:
             return blocks
@@ -1005,104 +1011,183 @@ class PageProcessor:
         reference_bboxes: Dict[str, List[Tuple[float, float, float, float]]],
         page_text_blocks: List[Tuple],
     ) -> List[str]:
-        """Extract all tables from the page, filter them, and convert to JSON.
+        """Run the independently selected table detectors and serialize tables.
 
-        Tables that violate margin rules, exceed the per‑page item limit, or are
-        deemed non‑useful are skipped.  Each retained table is formatted as a
-        JSON block and appended to ``content``.
+        Line-based detection always runs first when enabled. Text-position
+        detection is a separate method, not a fallback, and runs only when its
+        own option is enabled. Accepted line-table regions take precedence when
+        both methods are selected.
         """
         content: List[str] = []
-        # Fast pre-check: the default "lines" strategy can only build a table
-        # from vector lines or rectangles. Pages without any are skipped so we
-        # avoid find_tables()'s expensive per-character bbox extraction — this
-        # is the single largest cost in the pipeline for text-only pages.
-        if not self._page_has_table_lines(page):
-            return content
-        tables_obj = page.find_tables()
-        if not tables_obj or not tables_obj.tables:
-            return content
-
+        accepted_line_bboxes: List[Tuple[float, float, float, float]] = []
         table_num = 0
-        for table in tables_obj.tables:
-            table_num += 1
 
-            # Keep the parser output untouched. TableProcessor owns all
-            # reconstruction/cleanup logic; this dict is only the raw source.
-            raw_data = table.extract()
-            raw_table = TableProcessor.make_raw_table(
-                table,
-                raw_data,
-                page_num,
-                table_num,
-            )
+        # Method 1: existing PyMuPDF vector-line table detection.
+        if self.config.detect_tables_with_lines and self._page_has_table_lines(page):
+            tables_obj = page.find_tables()
+            if tables_obj and tables_obj.tables:
+                for table in tables_obj.tables:
+                    table_num += 1
+                    raw_data = table.extract()
+                    raw_table = TableProcessor.make_raw_table(
+                        table,
+                        raw_data,
+                        page_num,
+                        table_num,
+                    )
+                    accepted = self._process_table_candidate(
+                        page=page,
+                        raw_table=raw_table,
+                        page_num=page_num,
+                        table_num=table_num,
+                        reference_bboxes=reference_bboxes,
+                        page_text_blocks=page_text_blocks,
+                        content=content,
+                    )
+                    if accepted:
+                        accepted_line_bboxes.append(
+                            tuple(float(value) for value in raw_table["bbox"])
+                        )
 
-            # Build the final logical matrix from bbox geometry, then clean it.
-            cleaned_data, table_fix_count = TableProcessor.prepare_table_data(
-                raw_table,
-                hyphen_fix_enabled=self._effective_hyphen_fix_enabled,
-                return_fix_count=True,
-            )
+        # Method 2: text-block positioning. This detector does not inspect
+        # vector lines and is independently selectable in the GUI/config.
+        if self.config.detect_tables_without_lines:
+            detector = TextPositionTableDetector()
+            for raw_table in detector.detect(page):
+                candidate_bbox = tuple(float(value) for value in raw_table["bbox"])
 
-            table_bbox = BoundingBox.from_tuple(table.bbox).to_tuple()
+                # If both methods are enabled, accepted line tables win. Only
+                # suppress a text candidate when it describes the same region;
+                # a rejected line candidate does not block text detection.
+                if self.config.detect_tables_with_lines and any(
+                    self._table_bbox_overlap_ratio(candidate_bbox, line_bbox) >= 0.80
+                    for line_bbox in accepted_line_bboxes
+                ):
+                    continue
 
-            # ---- Margin check -------------------------------------------------
-            if check_margin_violation(
-                BoundingBox.from_tuple(table_bbox),
-                page.rect.width,
-                page.rect.height,
-                self.config,
-            ):
-                self.stats.tables_skipped_margin += 1
-                continue
-
-            # ---- Max‑items‑per‑page limit -------------------------------------
-            if (
-                self.config.max_items_per_page > 0
-                and len(reference_bboxes["tables"])
-                >= self.config.max_items_per_page
-            ):
-                self.stats.tables_skipped_limit += 1
-                continue
-
-            # ---- Usefulness filter -------------------------------------------
-            if not TableProcessor.is_useful_table(cleaned_data):
-                self.stats.tables_skipped += 1
-                continue
-
-            # ---- Process and serialize ----------------------------------------
-            table_data = TableProcessor.process_table(
-                cleaned_data,
-                page_num,
-                table_num,
-            )
-
-            # Skip tables with no actual data rows (e.g., only headline/description)
-            if table_data.data_rows_count == 0:
-                self.stats.tables_skipped += 1
-                continue
-
-            self.stats.table_hyphens_fixed += table_fix_count
-
-            # These blocks are removed from normal text output later.
-            attached_bboxes = set(reference_bboxes.get("attached_text_blocks", []))
-            
-            table_data = TableProcessor.attach_nearby_text_blocks(
-                table_data,
-                BoundingBox.from_tuple(table_bbox),
-                page_text_blocks,
-                attached_bboxes,
-                max_lines=2,
-                max_chars=250,
-                max_distance_px=10.0,
-                max_overlap_px=2.0,
-            )
-            reference_bboxes["attached_text_blocks"] = list(attached_bboxes)
-
-            self._record_table_counts(table_data)
-            reference_bboxes["tables"].append(table_bbox)
-            content.extend(self._format_table_output(table_data, page_num, table_num))
+                table_num += 1
+                raw_table["table_number"] = table_num
+                raw_table["page_number"] = page_num
+                self._process_table_candidate(
+                    page=page,
+                    raw_table=raw_table,
+                    page_num=page_num,
+                    table_num=table_num,
+                    reference_bboxes=reference_bboxes,
+                    page_text_blocks=page_text_blocks,
+                    content=content,
+                )
 
         return content
+
+    def _process_table_candidate(
+        self,
+        page: pymupdf.Page,
+        raw_table: Dict[str, Any],
+        page_num: int,
+        table_num: int,
+        reference_bboxes: Dict[str, List[Tuple[float, float, float, float]]],
+        page_text_blocks: List[Tuple],
+        content: List[str],
+    ) -> bool:
+        """Apply the shared validation, reconstruction, and output pipeline."""
+        raw_table["table_number"] = table_num
+        raw_table["page_number"] = page_num
+        table_bbox = BoundingBox.from_tuple(raw_table["bbox"]).to_tuple()
+
+        cleaned_data, table_fix_count = TableProcessor.prepare_table_data(
+            raw_table,
+            hyphen_fix_enabled=self._effective_hyphen_fix_enabled,
+            return_fix_count=True,
+        )
+
+        # The same rules apply to both detection methods.
+        if check_margin_violation(
+            BoundingBox.from_tuple(table_bbox),
+            page.rect.width,
+            page.rect.height,
+            self.config,
+        ):
+            self.stats.tables_skipped_margin += 1
+            return False
+
+        if (
+            self.config.max_items_per_page > 0
+            and len(reference_bboxes["tables"]) >= self.config.max_items_per_page
+        ):
+            self.stats.tables_skipped_limit += 1
+            return False
+
+        if not TableProcessor.is_useful_table(cleaned_data):
+            self.stats.tables_skipped += 1
+            return False
+
+        table_data = TableProcessor.process_table(
+            cleaned_data,
+            page_num,
+            table_num,
+        )
+        if table_data.data_rows_count == 0:
+            self.stats.tables_skipped += 1
+            return False
+
+        self.stats.table_hyphens_fixed += table_fix_count
+
+        attached_bboxes = set(reference_bboxes.get("attached_text_blocks", []))
+
+        # Do not let a text block already covered by an earlier accepted table
+        # be reused as the headline/description of a neighbouring table. This
+        # occurs in dense score sheets where the team-total/percentage block
+        # sits directly above the separate score-by-period table.
+        for block in page_text_blocks:
+            if not block or len(block) < 5:
+                continue
+            block_bbox = tuple(float(value) for value in block[:4])
+            if any(
+                self._table_bbox_overlap_ratio(block_bbox, existing_bbox) >= 0.95
+                for existing_bbox in reference_bboxes.get("tables", [])
+            ):
+                attached_bboxes.add(block_bbox)
+
+        table_data = TableProcessor.attach_nearby_text_blocks(
+            table_data,
+            BoundingBox.from_tuple(table_bbox),
+            page_text_blocks,
+            attached_bboxes,
+            max_lines=2,
+            max_chars=250,
+            max_distance_px=10.0,
+            max_overlap_px=2.0,
+            attach_below=(
+                table_data.description is None
+                or raw_table.get("detection_method") != "text_position_numeric_grid"
+            ),
+        )
+        reference_bboxes["attached_text_blocks"] = list(attached_bboxes)
+
+        self._record_table_counts(table_data)
+        reference_bboxes["tables"].append(table_bbox)
+        content.extend(self._format_table_output(table_data, page_num, table_num))
+        return True
+
+    @staticmethod
+    def _table_bbox_overlap_ratio(
+        first: Tuple[float, float, float, float],
+        second: Tuple[float, float, float, float],
+    ) -> float:
+        """Intersection divided by the smaller bbox area (duplicate test)."""
+        x0 = max(first[0], second[0])
+        y0 = max(first[1], second[1])
+        x1 = min(first[2], second[2])
+        y1 = min(first[3], second[3])
+        if x1 <= x0 or y1 <= y0:
+            return 0.0
+
+        intersection = (x1 - x0) * (y1 - y0)
+        first_area = max(0.0, first[2] - first[0]) * max(0.0, first[3] - first[1])
+        second_area = max(0.0, second[2] - second[0]) * max(0.0, second[3] - second[1])
+        smaller_area = min(first_area, second_area)
+        return intersection / smaller_area if smaller_area > 0 else 0.0
 
     @staticmethod
     def _page_has_table_lines(page: pymupdf.Page) -> bool:
@@ -2075,6 +2160,8 @@ def build_default_config(
     include_metadata: bool = True,
     no_formulas: bool = False,
     preserve_layout: bool = False,
+    tables_with_lines: bool = True,
+    tables_without_lines: bool = False,
 ) -> ConversionConfig:
 
     """Create a sensible default ``ConversionConfig`` for command‑line use.
@@ -2086,10 +2173,16 @@ def build_default_config(
     include_metadata : bool
         When ``True`` PDF document metadata is written once at the top of
         each output file.
+    tables_with_lines : bool
+        Independently enable the existing vector-line table detector.
+    tables_without_lines : bool
+        Independently enable text-position table detection.
     """
     return ConversionConfig(
         save_images=not no_images,
         save_drawings=not no_drawings,
+        detect_tables_with_lines=tables_with_lines,
+        detect_tables_without_lines=tables_without_lines,
         min_size_px=100,
         bbox_padding=20.0,
         row_tolerance=0.0195,
