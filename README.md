@@ -5,7 +5,7 @@
 or: https://github.com/kalle07/pdf2txt-parser/releases/download/_V8e/PDFParser-by-kalle07.exe
 <br>
 <br>
-📥 Downloads: <!--download-count-->108<!--/download-count--> 
+📥 Downloads: <!--download-count-->110<!--/download-count--> 
 <br>
 
 
