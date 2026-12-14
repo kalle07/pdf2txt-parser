@@ -1,7 +1,7 @@
 """Overlap, distance, and margin checks for parsed PDF regions."""
 
 import math
-from typing import Any, List, Optional, Tuple
+from typing import Any, Optional, Tuple
 
 from layout import BoundingBox
 

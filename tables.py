@@ -1,8 +1,6 @@
 """Table extraction cleanup and structuring utilities."""
 
 from dataclasses import dataclass
-import json
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 from overlap import (
     combine_nonempty_texts,
@@ -827,9 +825,9 @@ class TableProcessor:
                     best_above_text = stripped_text
                     best_above_gap = abs(gap)
 
-            # Candidate below the table. A detector-provided description row
-            # already contains the table's footer; do not attach the next
-            # section heading as an additional description.
+            # Candidate below the table. Some text-position detectors already
+            # provide a description/footer as part of the detected table; in
+            # that case the next section heading must not be attached as well.
             if attach_below and is_close_below_table(
                 table_bbox,
                 bbox,

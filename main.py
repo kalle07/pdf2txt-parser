@@ -346,7 +346,9 @@ If:
 Layout & Content Rules:
 • An attempt is made to reproduce page layout in columns (left → right) and blocks (top → bottom).
 • Not straight markdown format, so two columns are not side by side (visual) but one above the other -> this is essential for embedding.
-• some common types of tables with detectable structure are extracted and stored as JSON inside the TXT file -> best for embedding.
+• Table detection has two independent options: existing vector-line detection and text-position detection for tables without drawn grid lines.
+• If both table methods are enabled, accepted line-based tables take priority and duplicate text-position detections are suppressed.
+• Detected tables are extracted and stored as JSON inside the TXT file -> best for embedding.
 • Only join words split by a hyphen at the end of a line -> best for embedding.
 • Adds "Page X of Y" label at the beginning of every processed page.
 • Experimental, only formlas made with ms-office are saved as image
@@ -740,6 +742,8 @@ class PDFParserFrame(wx.Frame):
             self.chk_metadata,
             self.chk_preserve_layout,
             self.chk_post_only,
+            self.chk_tables_with_lines,
+            self.chk_tables_without_lines,
         ):
             chk.SetForegroundColour(t["text"])
             chk.SetBackgroundColour(t["panel_bg"])
@@ -1389,6 +1393,33 @@ class PDFParserFrame(wx.Frame):
 
         left_col.Add(cb_row2, 0, wx.EXPAND | wx.BOTTOM, 4)
 
+        # -------- independent table detection methods --------
+        table_row = wx.BoxSizer(wx.HORIZONTAL)
+
+        self.chk_tables_with_lines = wx.CheckBox(
+            panel,
+            label="Tables with lines",
+        )
+        self.chk_tables_with_lines.SetValue(True)
+        self.chk_tables_with_lines.SetToolTip(
+            "Use the existing PyMuPDF vector-line table detector."
+        )
+
+        self.chk_tables_without_lines = wx.CheckBox(
+            panel,
+            label="Tables without lines (text positions)",
+        )
+        self.chk_tables_without_lines.SetValue(False)
+        self.chk_tables_without_lines.SetToolTip(
+            "Independently detect tables from repeated text-block positions and alignment. "
+            "Does not use horizontal or vertical drawing lines. If both methods are enabled, "
+            "accepted line-based tables take priority and duplicate text-position results are suppressed."
+        )
+
+        table_row.Add(self.chk_tables_with_lines, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 2)
+        table_row.Add(self.chk_tables_without_lines, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 2)
+        left_col.Add(table_row, 0, wx.EXPAND | wx.BOTTOM, 4)
+
         # -------- image options --------
         opts_row = wx.BoxSizer(wx.HORIZONTAL)
 
@@ -1906,6 +1937,8 @@ class PDFParserFrame(wx.Frame):
             save_images=save_images,
             save_drawings=save_drawings,
             save_formulas=save_formulas,
+            detect_tables_with_lines=self.chk_tables_with_lines.GetValue(),
+            detect_tables_without_lines=self.chk_tables_without_lines.GetValue(),
             enable_margin_check=self.chk_margin.GetValue(),
             hyphen_fix_enabled=self.chk_hyphen.GetValue(),
             include_metadata=self.chk_metadata.GetValue(),
@@ -2038,6 +2071,7 @@ class PDFParserFrame(wx.Frame):
         images_saved: int,
         drawings_saved: int,
         formulas_saved: int = 0,
+        pdf_path: Optional[str] = None,
     ) -> None:
         """Throttled wrapper: limits progress updates to ~10/sec.
 
@@ -2292,6 +2326,8 @@ class PDFParserFrame(wx.Frame):
             self.chk_metadata,
             self.chk_preserve_layout,
             self.chk_post_only,
+            self.chk_tables_with_lines,
+            self.chk_tables_without_lines,
         ):
             chk.Enable(enable)
         self.spin_cores.Enable(enable)

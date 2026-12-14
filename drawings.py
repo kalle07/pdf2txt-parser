@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pymupdf
 
-from layout import BoundingBox, passes_size_filter
+from layout import BoundingBox
 from overlap import (
     calculate_bbox_distance,
     calculate_bbox_overlap,
